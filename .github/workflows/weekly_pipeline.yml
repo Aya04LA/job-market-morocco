@@ -1,9 +1,8 @@
-name: Weekly Job Market Pipeline
+name: Job Market Pipeline
 
 on:
-  schedule:
-    - cron: "0 1 * * 1"  # Every Monday 1AM UTC = 2AM Morocco
-  workflow_dispatch:      # Manual trigger from GitHub UI
+  # Manual only: the weekly schedule was removed when data collection stopped
+  workflow_dispatch:
     inputs:
       max_pages:
         description: "Pages per source (default 5)"
@@ -31,11 +30,11 @@ jobs:
           pip install -r requirements.txt
 
       - name: Restore database cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: jobs.db
-          key: jobs-db-${{ runner.os }}
-          restore-keys: jobs-db-
+          key: jobs-db-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: jobs-db-${{ runner.os }}-
 
       - name: Run pipeline
         env:
@@ -53,6 +52,7 @@ jobs:
           path: |
             jobs_nlp.csv
             skills_frequency.csv
+            metrics.json
           retention-days: 30
 
       - name: Save database cache
@@ -60,4 +60,4 @@ jobs:
         if: always()
         with:
           path: jobs.db
-          key: jobs-db-${{ runner.os }}-${{ github.run_number }}
+          key: jobs-db-${{ runner.os }}-${{ github.run_id }}

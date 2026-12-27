@@ -93,10 +93,14 @@ def _sector(cat_ids):
 
 
 def _contract(title, description):
-    text = f"{title} {description[:600]}".lower()
-    for keyword in ("stage", "cdi", "cdd", "intérim", "interim", "freelance", "alternance"):
-        if re.search(rf"\b{keyword}\b", text):
-            return keyword.upper() if keyword in ("cdi", "cdd") else keyword.capitalize()
+    # The title wins; in the body "stage" may only be a training period of a CDI
+    for text, keywords in (
+        (title, ("stage", "cdi", "cdd", "intérim", "interim", "freelance", "alternance")),
+        (description[:600], ("cdi", "cdd", "intérim", "interim", "freelance", "alternance", "stage")),
+    ):
+        for keyword in keywords:
+            if re.search(rf"\b{keyword}\b", text.lower()):
+                return keyword.upper() if keyword in ("cdi", "cdd") else keyword.capitalize()
     return "N/A"
 
 
@@ -176,6 +180,8 @@ def scrape_dreamjob(max_pages=5, db_path="jobs.db"):
             break
 
     conn.close()
+    if not new_jobs and not duplicates:
+        raise RuntimeError("Dreamjob returned no posts: site down or API changed")
     logger.info(f"Done — {len(new_jobs)} new, {duplicates} duplicates")
     return pd.DataFrame(new_jobs)
 

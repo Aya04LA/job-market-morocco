@@ -67,17 +67,14 @@ def save_job(conn, job: dict):
 # HTTP — persistent session with warm-up
 # =============================================================================
 
-USER_AGENTS = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-]
+# Identify the project honestly instead of posing as a browser
+USER_AGENT = "job-market-morocco/1.0 (+https://github.com/Aya04LA/job-market-morocco)"
 
 _session = requests.Session()
 
 def _get_headers(referer=None):
     h = {
-        "User-Agent": random.choice(USER_AGENTS),
+        "User-Agent": USER_AGENT,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8",
         "Accept-Encoding": "gzip, deflate, br",
@@ -172,6 +169,12 @@ def _extract_company_from_description(description):
     return "N/A"
 
 
+def _iso_date(text):
+    """"du 14/04/2026 au ..." -> "2026-04-14"."""
+    m = re.search(r"(\d{2})/(\d{2})/(\d{4})", text or "")
+    return f"{m.group(3)}-{m.group(2)}-{m.group(1)}" if m else "N/A"
+
+
 def parse_job_card(card):
     """
     Parse one job card from the Rekrute listing page.
@@ -241,8 +244,11 @@ def parse_job_card(card):
             elif any(k in low for k in ["formation", "niveau d'étude", "diplôme"]):
                 education = _after_colon(raw)
             elif "publication" in low:
-                m = re.search(r"du\s+(\d{2}/\d{2}/\d{4})", raw, re.IGNORECASE)
-                posted_date = m.group(1) if m else _after_colon(raw)
+                posted_date = _iso_date(raw)
+
+        if posted_date == "N/A":   # the date is not always inside a list item
+            m = re.search(r"publication[^0-9]*(\d{2}/\d{2}/\d{4})", card.get_text(" ", strip=True), re.IGNORECASE)
+            posted_date = _iso_date(m.group(1)) if m else "N/A"
 
         return {
             "title": title, "url": url, "company": company,
@@ -347,7 +353,8 @@ def parse_job_detail(url, referer=None):
 
 def scrape_rekrute(max_pages=5, db_path="jobs.db"):
     conn = init_database(db_path)
-    session_jobs, new_count, skip_count = [], 0, 0
+    session_jobs, new_count, skip_count, seen_count = [], 0, 0, 0
+    known_urls = {row[0] for row in conn.execute("SELECT url FROM jobs")}
 
     logger.info(f"Starting Rekrute — {max_pages} pages")
     _warm_up(REKRUTE_BASE_URL)
@@ -380,6 +387,10 @@ def scrape_rekrute(max_pages=5, db_path="jobs.db"):
         for card in cards:
             basic = parse_job_card(card)
             if not basic or not basic.get("url"):
+                continue
+            seen_count += 1
+            if basic["url"] in known_urls:   # don't download the detail page again
+                skip_count += 1
                 continue
 
             logger.info(f"  → {basic['title'][:55]}")
@@ -416,6 +427,9 @@ def scrape_rekrute(max_pages=5, db_path="jobs.db"):
             else:
                 skip_count += 1
 
+    if seen_count == 0:
+        conn.close()
+        raise RuntimeError("Rekrute returned no listings: site down or page layout changed")
     logger.info(f"Done — {new_count} new, {skip_count} duplicates")
 
     df = pd.DataFrame(session_jobs) if session_jobs else pd.DataFrame()

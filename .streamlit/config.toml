@@ -1,0 +1,20 @@
+# Pink in light mode, purple in dark mode. Streamlit follows the visitor's device,
+# and the ⋮ menu > Settings lets them choose. dashboard.py uses the same colours.
+[theme.light]
+primaryColor = "#c2185b"
+backgroundColor = "#fff0f5"
+secondaryBackgroundColor = "#fce4ec"
+textColor = "#2d1b2e"
+linkColor = "#ad1457"
+borderColor = "#f8bbd0"
+
+[theme.dark]
+primaryColor = "#7c6fff"
+backgroundColor = "#0f0f14"
+secondaryBackgroundColor = "#1e1e2e"
+textColor = "#e8e8f0"
+linkColor = "#a89fff"
+borderColor = "#2e2e45"
+
+[browser]
+gatherUsageStats = false

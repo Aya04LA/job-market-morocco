@@ -1,378 +1,161 @@
-# =============================================================================
-# NLP PIPELINE — Job Market Intelligence Platform
-# =============================================================================
-# Two tasks:
-#
-# TASK 1 — SKILL EXTRACTION (Named Entity Recognition)
-#   We scan job descriptions and extract technical/soft skills.
-#   WHY NER? Because "Python", "Docker", "gestion de projet" are entities
-#   hidden in free text. NER is the standard NLP approach to find them.
-#   Approach: rule-based matching with spaCy's PhraseMatcher.
-#   WHY rule-based and not a neural NER model? Because we have no labeled
-#   training data. Rule-based matching with a curated skills dictionary
-#   gives us 90%+ precision with zero training required. This is exactly
-#   what production NLP systems do.
-#
-# TASK 2 — SECTOR CLASSIFICATION
-#   126 of our 517 jobs have "Non spécifié" sector. We predict the sector
-#   from the job description using TF-IDF + Logistic Regression.
-#   WHY TF-IDF + LogReg and not a transformer? Because we have ~390 labeled
-#   examples — too few for fine-tuning a transformer reliably. Classic ML
-#   with TF-IDF works better at this scale and is fully explainable.
-#   WHY explainable? BCG/IBM interviewers WILL ask you to justify your
-#   model choice. "I chose LogReg because it's interpretable and suited
-#   for small datasets" is a stronger answer than "I used BERT because
-#   it's popular."
-# =============================================================================
+"""Skill extraction, sector classification and the summary files read by the dashboard.
 
-import re
-import sqlite3
+Outputs: jobs_nlp.csv, skills_frequency.csv, metrics.json
+"""
+
+import json
 import logging
-import pandas as pd
-import numpy as np
 from collections import Counter
+from datetime import datetime, timezone
 
-logging.basicConfig(level=logging.INFO, format='%(asctime)s | %(levelname)s | %(message)s')
+import pandas as pd
+from sklearn.dummy import DummyClassifier
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, f1_score
+from sklearn.model_selection import StratifiedGroupKFold, cross_val_predict
+from sklearn.pipeline import make_pipeline
+
+from data_cleaning import load_and_clean
+from skills import SKILL_TO_CATEGORY, extract_skills
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 logger = logging.getLogger(__name__)
 
+UNKNOWN_SECTORS = {"Non spécifié", "Autre"}
+CONFIDENCE_THRESHOLD = 0.40     # below this, the job stays "Non spécifié"
+N_FOLDS = 5
+MODEL_PARAMS = {"ngram_range": (1, 2), "max_features": 8000, "min_df": 2, "C": 5}
 
-# =============================================================================
-# SKILL DICTIONARY
-# Curated list of skills relevant to the Moroccan job market.
-# Organized by category so the dashboard can show "top category" breakdowns.
-# HOW TO EXTEND: add terms to any list — matcher picks them up automatically.
-# =============================================================================
-
-SKILLS_BY_CATEGORY = {
-    "Programming Languages": [
-        "python", "java", "javascript", "typescript", "c++", "c#", "php",
-        "ruby", "swift", "kotlin", "scala", "go", "rust", "matlab",
-        "vba", "bash", "shell", "perl", "sql", "plsql", "t-sql",
-    ],
-    "Web & Frontend": [
-        "html", "css", "react", "angular", "vue", "vue.js", "node.js",
-        "nodejs", "express", "django", "flask", "fastapi", "spring",
-        "spring boot", "laravel", "symfony", "asp.net", "jquery",
-        "bootstrap", "tailwind", "rest api", "api rest", "graphql",
-        "soap", "json", "xml",
-    ],
-    "Data & AI": [
-        "machine learning", "deep learning", "nlp", "computer vision",
-        "scikit-learn", "tensorflow", "keras", "pytorch", "pandas",
-        "numpy", "matplotlib", "seaborn", "power bi", "tableau",
-        "looker", "spss", "sas", "spark", "hadoop",
-        "data mining", "data analysis", "analyse de données",
-        "business intelligence", "etl", "data warehouse",
-        "feature engineering", "xgboost", "random forest",
-        "traitement de données", "modélisation",
-    ],
-    "Cloud & DevOps": [
-        "docker", "kubernetes", "aws", "azure", "gcp", "google cloud",
-        "jenkins", "gitlab ci", "github actions", "ci/cd", "terraform",
-        "ansible", "linux", "unix", "nginx", "apache", "mlflow",
-        "airflow", "git", "github", "gitlab", "devops", "mlops",
-        "microservices", "kafka", "rabbitmq",
-    ],
-    "Databases": [
-        "mysql", "postgresql", "oracle", "sql server", "mongodb",
-        "redis", "elasticsearch", "sqlite", "mariadb", "cassandra",
-        "firebase",
-    ],
-    "Business & Management": [
-        "gestion de projet", "project management", "agile", "scrum",
-        "kanban", "lean", "six sigma", "erp", "sap",
-        "salesforce", "crm", "microsoft office", "pack office",
-        "gestion budgétaire", "contrôle de gestion", "comptabilité",
-        "analyse financière", "audit", "fiscalité",
-    ],
-    "Soft Skills": [
-        "communication", "travail en équipe", "leadership", "autonomie",
-        "rigueur", "organisation", "adaptabilité", "esprit d'analyse",
-        "sens du service", "capacité d'analyse", "esprit d'équipe",
-        "gestion du stress", "polyvalence", "réactivité",
-    ],
-    "Languages": [
-        "français", "anglais", "arabe", "espagnol", "allemand",
-        "italien", "chinois", "bilingue", "trilingue",
-        "french", "english", "arabic", "spanish",
-    ],
-}
-
-SKILL_TO_CATEGORY = {
-    skill: category
-    for category, skills in SKILLS_BY_CATEGORY.items()
-    for skill in skills
-}
-ALL_SKILLS = list(SKILL_TO_CATEGORY.keys())
-
-
-# =============================================================================
-# TASK 1: SKILL EXTRACTION
-# =============================================================================
-
-def build_skill_matcher(nlp):
-    """
-    Build a spaCy PhraseMatcher loaded with all skills.
-    PhraseMatcher is faster than regex and linguistically aware.
-    LOWER attribute = case-insensitive matching.
-    """
-    from spacy.matcher import PhraseMatcher
-    matcher = PhraseMatcher(nlp.vocab, attr="LOWER")
-    patterns = [nlp.make_doc(skill) for skill in ALL_SKILLS]
-    matcher.add("SKILLS", patterns)
-    logger.info(f"Matcher built with {len(ALL_SKILLS)} skill patterns")
-    return matcher
-
-
-def extract_skills_from_text(text, nlp, matcher):
-    """Extract skills from a single text. Returns dict with skills + metadata."""
-    if not text or len(str(text).strip()) < 10:
-        return {"skills": [], "skills_count": 0, "skills_by_cat": {}, "top_category": "N/A"}
-
-    doc     = nlp(str(text).lower()[:50000])
-    matches = matcher(doc)
-
-    found = set()
-    for _, start, end in matches:
-        found.add(doc[start:end].text.lower())
-
-    by_cat = {}
-    for skill in found:
-        cat = SKILL_TO_CATEGORY.get(skill, "Other")
-        by_cat.setdefault(cat, []).append(skill)
-
-    top_cat = max(by_cat, key=lambda c: len(by_cat[c])) if by_cat else "N/A"
-
-    return {
-        "skills":        sorted(found),
-        "skills_count":  len(found),
-        "skills_by_cat": by_cat,
-        "top_category":  top_cat,
-    }
+OUTPUTS = ("jobs_nlp.csv", "skills_frequency.csv", "metrics.json")
 
 
 def run_skill_extraction(df):
-    """Run skill extraction on all rows. Adds skills columns to df."""
-    import spacy
-    logger.info("Loading spaCy model...")
-    nlp = spacy.load("fr_core_news_md")
-
-    # Disable unused components for speed — we only need tokenizer
-    disabled = [p for p in ["ner", "parser"] if p in nlp.pipe_names]
-    nlp.disable_pipes(disabled)
-
-    matcher = build_skill_matcher(nlp)
-    logger.info(f"Extracting skills from {len(df)} descriptions...")
-
-    results = []
-    for i, text in enumerate(df["description_clean"].fillna("")):
-        results.append(extract_skills_from_text(text, nlp, matcher))
-        if (i + 1) % 100 == 0:
-            logger.info(f"  {i+1}/{len(df)} processed")
-
+    """Add skills, skills_str, skills_count and top_skill_category."""
     df = df.copy()
-    df["skills"]             = [r["skills"] for r in results]
-    df["skills_count"]       = [r["skills_count"] for r in results]
-    df["top_skill_category"] = [r["top_category"] for r in results]
-    df["skills_str"]         = df["skills"].apply(lambda s: " | ".join(s))
-
-    logger.info(f"✓ Skill extraction done")
-    logger.info(f"  Jobs with 0 skills : {(df['skills_count'] == 0).sum()}")
-    logger.info(f"  Avg skills per job : {df['skills_count'].mean():.1f}")
+    df["skills"] = df["description_clean"].fillna("").apply(extract_skills)
+    df["skills_str"] = df["skills"].str.join(" | ")
+    df["skills_count"] = df["skills"].str.len()
+    df["top_skill_category"] = df["skills"].apply(
+        lambda found: Counter(SKILL_TO_CATEGORY[s] for s in found).most_common(1)[0][0] if found else "N/A"
+    )
+    logger.info(f"Skills: {df['skills_count'].mean():.1f} per job, {(df['skills_count'] == 0).sum()} jobs with none")
     return df
 
 
-# =============================================================================
-# TASK 2: SECTOR CLASSIFICATION
-#
-# TF-IDF quick explanation for your interviews:
-#   TF  = how often a word appears in THIS document
-#   IDF = how rare the word is across ALL documents
-#   Result: words that are frequent in a doc but rare overall score highest.
-#   "Docker" in an IT job description gets high TF-IDF because it appears
-#   a lot in that doc but rarely in finance or HR job descriptions.
-# =============================================================================
+def build_model():
+    """TF-IDF + logistic regression: suited to a few hundred examples and easy to inspect."""
+    return make_pipeline(
+        TfidfVectorizer(ngram_range=MODEL_PARAMS["ngram_range"], max_features=MODEL_PARAMS["max_features"],
+                        min_df=MODEL_PARAMS["min_df"], sublinear_tf=True, strip_accents="unicode"),
+        LogisticRegression(C=MODEL_PARAMS["C"], max_iter=1000, class_weight="balanced", random_state=42),
+    )
+
+
+def _text(df):
+    return df["title"].fillna("") + " " + df["description_clean"].fillna("")
+
+
+def _groups(df):
+    """Same employer, or same ad text when the employer is hidden: never split across folds."""
+    opening = df["description_clean"].fillna("").str[:150]
+    return df["company"].where(df["company"] != "Confidentiel", opening)
+
 
 def train_sector_classifier(df):
-    """
-    Train TF-IDF + Logistic Regression on jobs with known sectors.
-    Returns (vectorizer, classifier, label_encoder, metrics_dict)
-    """
-    from sklearn.feature_extraction.text import TfidfVectorizer
-    from sklearn.linear_model import LogisticRegression
-    from sklearn.model_selection import cross_val_score
-    from sklearn.preprocessing import LabelEncoder
-    import warnings
-    warnings.filterwarnings("ignore")
+    """Fit on jobs whose sector is known. Returns (model, evaluation)."""
+    train = df[~df["sector_clean"].isin(UNKNOWN_SECTORS)]
+    sizes = train["sector_clean"].value_counts()
+    train = train[train["sector_clean"].isin(sizes[sizes >= N_FOLDS].index)]
+    X, y = _text(train), train["sector_clean"]
 
-    exclude  = {"Non spécifié", "Autre"}
-    train_df = df[~df["sector_clean"].isin(exclude)].copy()
-    logger.info(f"Training classifier on {len(train_df)} labeled jobs, "
-                f"{train_df['sector_clean'].nunique()} sectors")
+    folds = StratifiedGroupKFold(n_splits=N_FOLDS, shuffle=True, random_state=42)
+    split = dict(groups=_groups(train), cv=folds)
+    pred = cross_val_predict(build_model(), X, y, **split)
+    baseline = cross_val_predict(DummyClassifier(strategy="most_frequent"), X, y, **split)
 
-    # Remove soft skill / language keywords from classifier input
-    # They appear in ALL sectors equally and add noise, not signal
-    NOISE_WORDS = {
-        "organisation", "rigueur", "communication", "autonomie",
-        "adaptabilité", "leadership", "réactivité", "français",
-        "anglais", "arabe", "polyvalence", "esprit"
+    labels = sorted(y.unique())
+    per_class = f1_score(y, pred, labels=labels, average=None, zero_division=0)
+    evaluation = {
+        "f1_macro": round(f1_score(y, pred, average="macro", zero_division=0), 3),
+        "f1_weighted": round(f1_score(y, pred, average="weighted", zero_division=0), 3),
+        "accuracy": round(accuracy_score(y, pred), 3),
+        "baseline_f1_macro": round(f1_score(y, baseline, average="macro", zero_division=0), 3),
+        "baseline_accuracy": round(accuracy_score(y, baseline), 3),
+        "n_train": len(train),
+        "n_folds": N_FOLDS,
+        "per_class": [
+            {"sector": name, "f1": round(float(f1), 3), "support": int((y == name).sum())}
+            for name, f1 in zip(labels, per_class)
+        ],
     }
-
-    def _remove_noise(text):
-        if not text:
-            return ""
-        words = text.lower().split()
-        return " ".join(w for w in words if w not in NOISE_WORDS)
-
-    train_df["text_for_clf"] = (
-        train_df["title"].fillna("").apply(_remove_noise) + " " +
-        train_df["description_clean"].fillna("").apply(_remove_noise)
-    )
-    
-
-    le = LabelEncoder()
-    y  = le.fit_transform(train_df["sector_clean"].values)
-
-    # ngram_range=(1,2): captures both words AND 2-word phrases
-    # "machine learning" as bigram is more informative than separate words
-    vectorizer = TfidfVectorizer(
-        ngram_range=(1, 2),
-        max_features=8000,
-        sublinear_tf=True,   # log normalization — reduces impact of very frequent words
-        min_df=2,
-        strip_accents="unicode",
-    )
-    X = vectorizer.fit_transform(train_df["text_for_clf"].values)
-
-    # class_weight="balanced" = adjusts for imbalanced sectors
-    # (114 IT jobs vs 3 Logistics — without this, model ignores small classes)
-    clf = LogisticRegression(C=5, max_iter=1000, class_weight="balanced", random_state=42)
-    clf.fit(X, y)
-
-    # 5-fold cross-validation — more reliable than single train/test split
-    cv_scores = cross_val_score(clf, X, y, cv=5, scoring="f1_macro")
-    logger.info(f"✓ Classifier trained | CV F1-macro: {cv_scores.mean():.3f} ± {cv_scores.std():.3f}")
-
-    return vectorizer, clf, le, {
-        "cv_f1_mean": cv_scores.mean(),
-        "cv_f1_std":  cv_scores.std(),
-        "n_train":    len(train_df),
-    }
+    logger.info(f"Classifier: macro-F1 {evaluation['f1_macro']} (majority baseline {evaluation['baseline_f1_macro']})")
+    return build_model().fit(X, y), evaluation
 
 
-def predict_missing_sectors(df, vectorizer, clf, le):
-    """Predict sectors for 'Non spécifié' and 'Autre' jobs."""
+def predict_missing_sectors(df, model):
+    """Fill unknown sectors when the model is confident enough."""
     df = df.copy()
-    needs_pred = df["sector_clean"].isin({"Non spécifié", "Autre"})
-
-    df["sector_final"]      = df["sector_clean"]
-    df["sector_predicted"]  = False
+    df["sector_final"] = df["sector_clean"]
+    df["sector_predicted"] = False
     df["sector_confidence"] = 1.0
 
-    if not needs_pred.any():
-        return df
-
-    pred_df = df[needs_pred].copy()
-    pred_df["text_for_clf"] = (
-        pred_df["title"].fillna("") + " " +
-        pred_df["description_clean"].fillna("")
-    )
-
-    X     = vectorizer.transform(pred_df["text_for_clf"].values)
-    probs = clf.predict_proba(X)
-    preds = clf.predict(X)
-
-    labels  = le.inverse_transform(preds)
-    confs   = probs.max(axis=1)
-
-    # Only accept predictions above 40% confidence
-    # Below that the model is guessing — keep "Non spécifié" instead
-    THRESHOLD = 0.40
-    for i, idx in enumerate(df[needs_pred].index):
-        if confs[i] >= THRESHOLD:
-            df.at[idx, "sector_final"]      = labels[i]
-            df.at[idx, "sector_predicted"]  = True
-            df.at[idx, "sector_confidence"] = round(float(confs[i]), 3)
-
-    n = df["sector_predicted"].sum()
-    logger.info(f"✓ Sectors predicted: {n}/{needs_pred.sum()} above {THRESHOLD} threshold")
-    logger.info(f"\nFinal sector distribution:\n{df['sector_final'].value_counts().to_string()}")
+    todo = df.index[df["sector_clean"].isin(UNKNOWN_SECTORS)]
+    if len(todo):
+        probs = model.predict_proba(_text(df.loc[todo]))
+        confidence = pd.Series(probs.max(axis=1), index=todo)
+        labels = pd.Series(model.classes_[probs.argmax(axis=1)], index=todo)
+        kept = confidence.index[confidence >= CONFIDENCE_THRESHOLD]
+        df.loc[kept, "sector_final"] = labels[kept]
+        df.loc[kept, "sector_predicted"] = True
+        df.loc[kept, "sector_confidence"] = confidence[kept].round(3)
+        logger.info(f"Sectors predicted: {len(kept)}/{len(todo)} above {CONFIDENCE_THRESHOLD}")
     return df
 
 
-# =============================================================================
-# SKILL FREQUENCY ANALYSIS
-# Produces the "most in-demand skills" ranking for the dashboard.
-# =============================================================================
-
 def compute_skill_frequency(df):
-    """Count skill occurrences across all jobs. Returns sorted DataFrame."""
-    all_found = []
-    for skills_list in df["skills"]:
-        if isinstance(skills_list, list):
-            all_found.extend(skills_list)
-
-    counts = Counter(all_found)
-    freq_df = pd.DataFrame([
-        {
-            "skill":    skill,
-            "count":    count,
-            "category": SKILL_TO_CATEGORY.get(skill, "Other"),
-            "pct_jobs": round(count / len(df) * 100, 1),
-        }
-        for skill, count in counts.most_common()
-    ])
-
-    if not freq_df.empty:
-        logger.info(f"\nTop 15 most in-demand skills:")
-        logger.info(f"\n{freq_df.head(15)[['skill','count','pct_jobs','category']].to_string()}")
-
-    return freq_df
+    counts = Counter(skill for found in df["skills"] for skill in found)
+    return pd.DataFrame(
+        [{"skill": s, "count": n, "category": SKILL_TO_CATEGORY[s], "pct_jobs": round(n / len(df) * 100, 1)}
+         for s, n in counts.most_common()],
+        columns=["skill", "count", "category", "pct_jobs"],
+    )
 
 
-# =============================================================================
-# FULL PIPELINE
-# =============================================================================
+def build_metrics(df, evaluation):
+    """Everything the dashboard states about the data and the model."""
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "data": {
+            "n_jobs": len(df),
+            "sources": {k: int(v) for k, v in df["source"].value_counts().items()},
+            "scraped_from": df["scraped_at"].min()[:10],
+            "scraped_to": df["scraped_at"].max()[:10],
+        },
+        "classifier": {
+            **evaluation,
+            "threshold": CONFIDENCE_THRESHOLD,
+            "n_to_predict": int(df["sector_clean"].isin(UNKNOWN_SECTORS).sum()),
+            "n_predicted": int(df["sector_predicted"].sum()),
+        },
+    }
+
 
 def run_nlp_pipeline(db_path="jobs.db"):
-    """
-    Run full NLP pipeline end to end.
-    Returns (df_final, skill_freq_df)
+    """Run every step and write OUTPUTS. Returns (df, skill_freq, metrics, model)."""
+    df = run_skill_extraction(load_and_clean(db_path))
+    model, evaluation = train_sector_classifier(df)
+    df = predict_missing_sectors(df, model)
+    skill_freq = compute_skill_frequency(df)
+    metrics = build_metrics(df, evaluation)
 
-    Usage:
-        from nlp_pipeline import run_nlp_pipeline
-        df, skill_freq = run_nlp_pipeline("jobs.db")
-    """
-    from data_cleaning import load_and_clean
-
-    logger.info("=" * 55)
-    logger.info("NLP PIPELINE START")
-    logger.info("=" * 55)
-
-    df                        = load_and_clean(db_path)
-    df                        = run_skill_extraction(df)
-    vectorizer, clf, le, m    = train_sector_classifier(df)
-    df                        = predict_missing_sectors(df, vectorizer, clf, le)
-    skill_freq                = compute_skill_frequency(df)
-
-    df.to_csv("jobs_nlp.csv", index=False, encoding="utf-8-sig")
-    skill_freq.to_csv("skills_frequency.csv", index=False, encoding="utf-8-sig")
-
-    logger.info("\n" + "=" * 55)
-    logger.info("NLP PIPELINE COMPLETE")
-    logger.info(f"  Total jobs        : {len(df)}")
-    logger.info(f"  With skills found : {(df['skills_count'] > 0).sum()}")
-    logger.info(f"  Avg skills / job  : {df['skills_count'].mean():.1f}")
-    logger.info(f"  Sectors predicted : {df['sector_predicted'].sum()}")
-    logger.info(f"  Classifier CV-F1  : {m['cv_f1_mean']:.3f}")
-    logger.info("  Saved: jobs_nlp.csv, skills_frequency.csv")
-    logger.info("=" * 55)
-
-    return df, skill_freq
+    df.drop(columns=["skills"]).to_csv(OUTPUTS[0], index=False, encoding="utf-8-sig")
+    skill_freq.to_csv(OUTPUTS[1], index=False, encoding="utf-8-sig")
+    with open(OUTPUTS[2], "w", encoding="utf-8") as f:
+        json.dump(metrics, f, ensure_ascii=False, indent=2)
+    logger.info(f"Saved {', '.join(OUTPUTS)}")
+    return df, skill_freq, metrics, model
 
 
 if __name__ == "__main__":
-    df, skill_freq = run_nlp_pipeline("jobs.db")
-    print("\nSample:")
-    print(df[["title", "skills_count", "skills_str",
-              "sector_final", "sector_predicted"]].head(10).to_string())
+    run_nlp_pipeline()

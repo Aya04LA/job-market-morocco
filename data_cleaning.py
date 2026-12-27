@@ -1,28 +1,38 @@
-# =============================================================================
-# DATA CLEANING — Job Market Intelligence Platform
-# =============================================================================
-# WHY clean before NLP?
-# NLP models are sensitive to noise. If "Casablanca et région - Maroc" and
-# "Casablanca-Mohammedia" are treated as different cities, your location-based
-# analysis will be garbage. Same for sectors. Clean data = trustworthy insights.
-#
-# This module handles:
-#   1. Location normalization  → "Casablanca et région - Maroc" → "Casablanca"
-#   2. Sector normalization    → messy strings → clean categories
-#   3. Contract type cleanup   → "CDI " / "cdi" / "Contrat CDI" → "CDI"
-#   4. Salary parsing          → "15 000 - 20 000 DH" → low=15000, high=20000
-#   5. Salary bucket labeling  → for classification model (Bas/Moyen/Élevé)
-#   6. Description cleaning    → strip HTML artifacts, normalize whitespace
-# =============================================================================
+"""Data cleaning: turns raw scraped rows into consistent cities, sectors, contracts,
+companies, salaries and plain-text descriptions."""
 
 import re
 import sqlite3
 import pandas as pd
-import numpy as np
 import logging
+import unicodedata
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s | %(levelname)s | %(message)s')
 logger = logging.getLogger(__name__)
+
+
+def strip_accents(text: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+
+
+def _has_word(keyword: str, text: str) -> bool:
+    """Whole-word test on accent-stripped text: "ia" must not match "commercial"."""
+    return re.search(rf"(?<!\w){re.escape(strip_accents(keyword))}(?!\w)", text) is not None
+
+
+def _key(raw: str) -> str:
+    return strip_accents(raw.lower())
+
+
+EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+PHONE = re.compile(r"(?:\+212|00212|(?<!\d)0)[\s.\-]?(?:\(0\))?[5-8](?:[\s.\-]?\d){8}(?!\d)")
+
+
+def redact_contacts(text):
+    """Hide emails and Moroccan phone numbers: ads often name a private contact."""
+    if not isinstance(text, str):
+        return text
+    return PHONE.sub("[téléphone masqué]", EMAIL.sub("[e-mail masqué]", text))
 
 
 # =============================================================================
@@ -78,7 +88,7 @@ def extract_city_from_title(title: str) -> str:
         candidate = m.group(1).strip()
         # Try to normalize the extracted city
         for keyword, clean_name in LOCATION_MAP.items():
-            if keyword in candidate.lower():
+            if _has_word(keyword, _key(candidate)):
                 return clean_name
         return candidate
     return ""
@@ -96,10 +106,13 @@ def normalize_location(raw: str, title: str = "") -> str:
       "1 poste(s) - Maroc"            → extracted from title
       "Tout le Maroc - Maroc"         → "Tout le Maroc"
     """
-    if not raw or raw == "N/A":
+    if not isinstance(raw, str) or not raw or raw == "N/A":
         return "Non spécifié"
 
     low = raw.lower()
+
+    if _has_word("international", _key(raw)):
+        return "International"
 
     # "tout le maroc" or generic national postings
     if any(k in low for k in ["tout le maroc", "maroc entier", "national"]):
@@ -116,7 +129,7 @@ def normalize_location(raw: str, title: str = "") -> str:
 
     # Match against known cities
     for keyword, clean_name in LOCATION_MAP.items():
-        if keyword in low:
+        if _has_word(keyword, _key(raw)):
             return clean_name
 
     # Fallback: strip "- Maroc" suffix
@@ -137,9 +150,9 @@ SECTOR_MAP = {
     # IT & Tech
     "informatique":         "IT & Tech",
     "électronique":         "IT & Tech",
-    "electronique":         "IT & Tech",
     "télécommunication":    "IT & Tech",
-    "telecommunication":    "IT & Tech",
+    "télécom":              "IT & Tech",
+    "internet":             "IT & Tech",
     "digital":              "IT & Tech",
     "numérique":            "IT & Tech",
     "logiciel":             "IT & Tech",
@@ -157,28 +170,34 @@ SECTOR_MAP = {
     "immobilier":           "Finance & Banque",
 
     # Industry & Engineering
+    "industries":           "Industrie & Ingénierie",
     "industrie":            "Industrie & Ingénierie",
     "ingénierie":           "Industrie & Ingénierie",
     "btp":                  "Industrie & Ingénierie",
     "construction":         "Industrie & Ingénierie",
     "énergie":              "Industrie & Ingénierie",
-    "energie":              "Industrie & Ingénierie",
     "mines":                "Industrie & Ingénierie",
     "chimie":               "Industrie & Ingénierie",
     "agroalimentaire":      "Industrie & Ingénierie",
     "agriculture":          "Industrie & Ingénierie",
     "automobile":           "Industrie & Ingénierie",
     "aéronautique":         "Industrie & Ingénierie",
+    "production":           "Industrie & Ingénierie",
+    "métallurgie":          "Industrie & Ingénierie",
+    "mécanique":            "Industrie & Ingénierie",
+    "électricité":          "Industrie & Ingénierie",
+    "bâtiment":             "Industrie & Ingénierie",
+    "génie civil":          "Industrie & Ingénierie",
 
     # Commerce & Marketing
-    # NOTE: "commercial" alone is too broad (catches "Responsable Commercial" in IT firms)
-    # so we match the sector label specifically, not job titles
     "commerce":             "Commerce & Marketing",
     "marketing":            "Commerce & Marketing",
     "grande distribution":  "Commerce & Marketing",
     "vente et distribution": "Commerce & Marketing",
     "communication":        "Commerce & Marketing",
     "publicité":            "Commerce & Marketing",
+    "commercial":           "Commerce & Marketing",
+    "distribution":         "Commerce & Marketing",
 
     # HR & Admin
     "ressources humaines":  "RH & Administration",
@@ -187,6 +206,7 @@ SECTOR_MAP = {
     "secrétariat":          "RH & Administration",
     "juridique":            "RH & Administration",
     "droit":                "RH & Administration",
+    "assistanat":           "RH & Administration",
 
     # Health
     "santé":                "Santé",
@@ -210,7 +230,6 @@ SECTOR_MAP = {
     "transport":            "Logistique & Transport",
     "supply chain":         "Logistique & Transport",
     "hôtellerie":           "Tourisme & Hôtellerie",
-    "hotellerie":           "Tourisme & Hôtellerie",
     "tourisme":             "Tourisme & Hôtellerie",
     "restauration":         "Tourisme & Hôtellerie",
 }
@@ -224,16 +243,16 @@ def normalize_sector(raw: str) -> str:
       "Secteur d´activité"                                  → "Non spécifié"
       "Banque / Assurance - Secteur Finance"                → "Finance & Banque"
     """
-    if not raw or raw == "N/A":
+    if not isinstance(raw, str) or not raw or raw == "N/A":
         return "Non spécifié"
 
     # Generic label with no real value
     if re.match(r"^secteur\s+d[´'`]activit", raw, re.IGNORECASE):
         return "Non spécifié"
 
-    low = raw.lower()
+    key = _key(raw)
     for keyword, clean_name in SECTOR_MAP.items():
-        if keyword in low:
+        if _has_word(keyword, key):
             return clean_name
 
     return "Autre"
@@ -255,63 +274,49 @@ CONTRACT_MAP = {
 }
 
 def normalize_contract(raw: str) -> str:
-    if not raw or raw == "N/A":
+    if not isinstance(raw, str) or not raw or raw == "N/A":
         return "Non spécifié"
-    low = raw.lower()
+    key = _key(raw)
     for keyword, clean in CONTRACT_MAP.items():
-        if keyword in low:
+        if _has_word(keyword, key):
             return clean
     return "Autre"
 
 
 # =============================================================================
 # 4. SALARY PARSING
-# WHY parse salary? We need numeric values for the ML model.
-# Salaries in Moroccan job posts look like:
-#   "15 000 - 20 000 DH/mois"
-#   "Entre 8000 et 12000 MAD"
-#   "NC" / "Non communiqué" / "N/A"
+# Accepts "15 000 - 20 000 DH", "Entre 8000 et 12000 MAD", "15.000 dhs", "< 4 000 DH".
 # =============================================================================
 
-def _looks_like_salary(raw: str) -> bool:
-    if not raw or raw in ("N/A", "NC", "Non communiqué", "Non spécifié"):
-        return False
-    # Must have BOTH a 4-6 digit number AND a currency word
-    # Use word boundary for "dh" to avoid matching inside words
-    has_number   = bool(re.search(r'\b\d{4,6}\b', raw))
-    has_currency = bool(re.search(r'\bdh\b|\bdhs\b|\bmad\b|\bdirham\b', raw, re.IGNORECASE))
-    return has_number and has_currency
+_THOUSANDS = re.compile(r"(?<!\d)(\d{1,3})[\s.,\u00a0\u202f](?=\d{3}(?!\d))")
+_CURRENCY = re.compile(r"(?<![a-z])(?:dhs?|mad|dirhams?)(?![a-z])", re.IGNORECASE)
 
 
 def parse_salary(raw: str):
     """
-    Extract (salary_low, salary_high, salary_mid) from raw salary string.
-    Returns (None, None, None) when salary is not available OR when the
-    field doesn't actually look like a salary (avoids false positives).
-    All values in MAD/month.
-
-    WHY return midpoint? The ML model needs a single target value.
-    Midpoint is the standard approach for range regression.
+    Extract (low, high, mid) in MAD/month, or (None, None, None).
+    Amounts must sit just before a currency, so other numbers in a sentence are ignored.
     """
-    if not _looks_like_salary(raw):
-        return None, None, None
-
-    # Remove thousands separators and currency labels, keep digits and separators
-    numbers = re.findall(r'\d{4,6}', raw.replace(' ', '').replace('\u202f', ''))
-    numbers = [int(n) for n in numbers if 1000 <= int(n) <= 200000]
-
-    if len(numbers) >= 2:
-        low, high = min(numbers[:2]), max(numbers[:2])
-        return low, high, (low + high) / 2
-    elif len(numbers) == 1:
-        return numbers[0], numbers[0], float(numbers[0])
-
-    return None, None, None
+    none = (None, None, None)
+    if not isinstance(raw, str):
+        return none
+    text = _THOUSANDS.sub(r"\1", raw)
+    currency = _CURRENCY.search(text)
+    if not currency:
+        return none
+    before = text[max(0, currency.start() - 40):currency.start()]
+    numbers = [int(n) for n in re.findall(r"(?<!\d)\d{4,6}(?!\d)", before)]
+    numbers = [n for n in numbers if 1000 <= n <= 200000][-2:]
+    if not numbers:
+        return none
+    low, high = min(numbers), max(numbers)
+    if low == high and re.search(r"(?:<|moins de)\s*\d+\s*$", before, re.IGNORECASE):
+        return None, high, float(high)      # "< 4 000 DH": only an upper bound
+    return low, high, (low + high) / 2
 
 
 def label_salary_bucket(mid) -> str:
-    import math
-    if mid is None or (isinstance(mid, float) and math.isnan(mid)):
+    if pd.isna(mid):
         return "Non communiqué"
     if mid < 6000:
         return "Bas"
@@ -324,8 +329,7 @@ def label_salary_bucket(mid) -> str:
 # =============================================================================
 # 5. DESCRIPTION CLEANING
 # Raw descriptions contain HTML artifacts, repeated whitespace, pipe separators
-# from our scraper, and sometimes binary garbage. We want clean plain text
-# for the NLP model.
+# from our scraper, and sometimes binary garbage.
 # =============================================================================
 
 def clean_description(raw: str) -> str:
@@ -338,18 +342,43 @@ def clean_description(raw: str) -> str:
       3. Collapse whitespace
       4. Strip leading/trailing junk
     """
-    if not raw or raw == "N/A":
+    if not isinstance(raw, str) or not raw or raw == "N/A":
         return ""
 
-    text = raw
+    text = redact_contacts(raw)
     text = re.sub(r'<[^>]+>', ' ', text)           # remove HTML tags
     text = re.sub(r'\|', '\n', text)               # pipe → newline
-    text = re.sub(r'[^\w\s\-\.,;:()\'\"/\n]', ' ', text)  # keep useful punctuation
+    text = re.sub(r'[^\w\s\-\.,;:()\'\"/\n+#’&%\[\]]', ' ', text)  # keep useful punctuation
     text = re.sub(r'[ \t]+', ' ', text)            # collapse spaces
     text = re.sub(r'\n{3,}', '\n\n', text)         # max 2 consecutive newlines
     text = text.strip()
 
     return text
+
+
+# =============================================================================
+# COMPANY NAMES
+# Rekrute often hides the employer, and the scraper then picks up the first words of
+# the intro ("Présent depuis 1997 au Maroc"). Those are not names.
+# =============================================================================
+
+_NOT_A_NAME = re.compile(
+    r"^(?:n/a|present|avec|acteur|actrice|situe|fort|fondee?|creee?|nee?|au coeur|au cœur|c'est|"
+    r"partenaire|riche|die|base|pionnier|redonner|joining|rejoindre|rattache|engage|la|pour|"
+    r"what|inaugurated|l'expert|depuis|leader|specialis\w*|nous|notre|vous)(?![\w])", re.IGNORECASE)
+_NAME_THEN_VERB = re.compile(
+    r"\s+(?:is|propose|accompagne|developpe|développe|devient|a pour|est|recrute)\s.*$|\s+:\s.*$|\s*[–-]\s*$")
+
+
+def clean_company(raw: str) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        return "Confidentiel"
+    name = re.sub(r"\s+", " ", raw.replace("’", "'")).strip()
+    name = _NAME_THEN_VERB.sub("", name)
+    name = re.sub(r"'s$", "", name).strip(" .,–-")
+    if not name or len(name) > 60 or _NOT_A_NAME.match(strip_accents(name)):
+        return "Confidentiel"
+    return name
 
 
 # =============================================================================
@@ -387,6 +416,9 @@ def clean_jobs_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     cleaned["salary_bucket"] = cleaned["salary_mid"].apply(label_salary_bucket)
     logger.info(f"✓ Salaries parsed — {cleaned['salary_mid'].notna().sum()} with numeric values")
 
+    cleaned["company"] = cleaned["company"].apply(clean_company)
+    cleaned["description"] = cleaned["description"].apply(redact_contacts)
+
     # Description
     cleaned["description_clean"] = cleaned["description"].apply(clean_description)
     logger.info("✓ Descriptions cleaned")
@@ -417,7 +449,7 @@ def load_and_clean(db_path="jobs.db") -> pd.DataFrame:
 
 
 def cleaning_report(df_raw: pd.DataFrame, df_clean: pd.DataFrame):
-    """Print a before/after comparison — useful to paste in your report."""
+    """Print a before/after comparison."""
     print("\n" + "="*55)
     print("CLEANING REPORT")
     print("="*55)
@@ -433,16 +465,6 @@ def cleaning_report(df_raw: pd.DataFrame, df_clean: pd.DataFrame):
     print(df_clean["salary_bucket"].value_counts().to_string())
     print("="*55 + "\n")
 
-
-# =============================================================================
-# RUN IN VS CODE / TERMINAL:
-#   python data_cleaning.py
-#
-# OR import in your main notebook:
-#   from data_cleaning import load_and_clean, cleaning_report
-#   df_clean = load_and_clean("jobs.db")
-#   cleaning_report(df_raw, df_clean)
-# =============================================================================
 
 if __name__ == "__main__":
     import sqlite3

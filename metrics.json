@@ -1,0 +1,66 @@
+{
+  "generated_at": "2026-12-27T20:02:16+00:00",
+  "data": {
+    "n_jobs": 600,
+    "sources": {
+      "rekrute": 426,
+      "emploi_ma": 174
+    },
+    "scraped_from": "2026-04-19",
+    "scraped_to": "2026-04-24"
+  },
+  "classifier": {
+    "f1_macro": 0.392,
+    "f1_weighted": 0.563,
+    "accuracy": 0.604,
+    "baseline_f1_macro": 0.052,
+    "baseline_accuracy": 0.26,
+    "n_train": 427,
+    "n_folds": 5,
+    "per_class": [
+      {
+        "sector": "Centre d'Appels / BPO",
+        "f1": 0.242,
+        "support": 25
+      },
+      {
+        "sector": "Commerce & Marketing",
+        "f1": 0.234,
+        "support": 47
+      },
+      {
+        "sector": "Finance & Banque",
+        "f1": 0.8,
+        "support": 111
+      },
+      {
+        "sector": "IT & Tech",
+        "f1": 0.739,
+        "support": 88
+      },
+      {
+        "sector": "Industrie & Ingénierie",
+        "f1": 0.613,
+        "support": 98
+      },
+      {
+        "sector": "RH & Administration",
+        "f1": 0.326,
+        "support": 24
+      },
+      {
+        "sector": "Santé",
+        "f1": 0.0,
+        "support": 24
+      },
+      {
+        "sector": "Tourisme & Hôtellerie",
+        "f1": 0.182,
+        "support": 10
+      }
+    ],
+    "threshold": 0.4,
+    "n_to_predict": 170,
+    "n_predicted": 65
+  }
+}
